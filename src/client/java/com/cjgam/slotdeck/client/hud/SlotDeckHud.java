@@ -4,21 +4,14 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.util.Mth;
 import net.minecraft.world.item.ItemStack;
+import com.cjgam.slotdeck.client.deck.ClientDeckState;
 
 public final class SlotDeckHud {
 
     public static final int SLOT_COUNT = 5;
 
-    private static final int FIRST_DECK_SLOT = 9;
-
     private static final float OPEN_DURATION_MS = 140.0F;
     private static final float CLOSE_DURATION_MS = 100.0F;
-
-    /*
-     * Objetos temporales para comprobar el renderizado.
-     * Más adelante serán reemplazados por los objetos
-     * guardados realmente en cada Deck.
-     */
 
     private static boolean requestedOpen;
     private static int selectedIndex;
@@ -61,6 +54,17 @@ public final class SlotDeckHud {
     public static void selectPrevious() {
         selectedIndex =
                 (selectedIndex - 1 + SLOT_COUNT) % SLOT_COUNT;
+    }
+
+    public static void setSelectedIndex(
+            int newSelectedIndex
+    ) {
+        if (newSelectedIndex < 0
+                || newSelectedIndex >= SLOT_COUNT) {
+            return;
+        }
+
+        selectedIndex = newSelectedIndex;
     }
 
     public static void render(
@@ -172,9 +176,15 @@ public final class SlotDeckHud {
             int itemX = x + (slotSize - 16) / 2;
             int itemY = startY + (slotSize - 16) / 2;
 
+            int deckIndex =
+                    client.player
+                            .getInventory()
+                            .getSelectedSlot();
+
             ItemStack stack =
-                    client.player.getInventory().getItem(
-                            FIRST_DECK_SLOT + index
+                    ClientDeckState.getItem(
+                            deckIndex,
+                            index
                     );
 
             graphics.item(

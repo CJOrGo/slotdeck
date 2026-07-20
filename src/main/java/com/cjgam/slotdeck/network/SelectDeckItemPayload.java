@@ -7,7 +7,8 @@ import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.minecraft.resources.Identifier;
 
 public record SelectDeckItemPayload(
-        int deckIndex
+        int deckIndex,
+        int selectedIndex
 ) implements CustomPacketPayload {
 
     public static final Identifier ID =
@@ -25,6 +26,10 @@ public record SelectDeckItemPayload(
             > CODEC = StreamCodec.composite(
             ByteBufCodecs.INT,
             SelectDeckItemPayload::deckIndex,
+
+            ByteBufCodecs.INT,
+            SelectDeckItemPayload::selectedIndex,
+
             SelectDeckItemPayload::new
     );
 

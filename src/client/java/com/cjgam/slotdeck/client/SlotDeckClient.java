@@ -14,6 +14,9 @@ import org.lwjgl.glfw.GLFW;
 import com.cjgam.slotdeck.network.SelectDeckItemPayload;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import com.cjgam.slotdeck.client.screen.SlotDeckScreen;
+import com.cjgam.slotdeck.client.deck.ClientDeckState;
+import com.cjgam.slotdeck.network.RequestDeckSyncPayload;
+import com.cjgam.slotdeck.network.SyncDeckPayload;
 
 public class SlotDeckClient implements ClientModInitializer {
 
@@ -31,9 +34,32 @@ public class SlotDeckClient implements ClientModInitializer {
 	@Override
 	public void onInitializeClient() {
 		registerKeyMapping();
+		registerClientReceivers();
 		registerHud();
 		registerHotbarScroll();
 		registerClientTick();
+	}
+
+	private static void registerClientReceivers() {
+		ClientPlayNetworking.registerGlobalReceiver(
+				SyncDeckPayload.TYPE,
+				(payload, context) -> {
+					ClientDeckState.apply(payload);
+
+					int deckIndex = payload.deckIndex();
+
+					Minecraft client = context.client();
+
+					if (client.gui.screen() instanceof SlotDeckScreen screen) {
+						screen.refreshDeckFromState(deckIndex);
+						screen.refreshInventoryFromPlayer();
+					}
+
+					SlotDeckHud.setSelectedIndex(
+							ClientDeckState.getActiveIndex(deckIndex)
+					);
+				}
+		);
 	}
 
 	private static void registerKeyMapping() {
@@ -105,10 +131,26 @@ public class SlotDeckClient implements ClientModInitializer {
 
 			if (keyPressed && !wasKeyPressed) {
 				if (shiftPressed) {
+					ClientPlayNetworking.send(
+							new RequestDeckSyncPayload(
+									client.player
+											.getInventory()
+											.getSelectedSlot()
+							)
+					);
+
 					client.setScreenAndShow(
 							new SlotDeckScreen()
 					);
 				} else {
+					ClientPlayNetworking.send(
+							new RequestDeckSyncPayload(
+									client.player
+											.getInventory()
+											.getSelectedSlot()
+							)
+					);
+
 					SlotDeckHud.open();
 				}
 			}
@@ -134,8 +176,16 @@ public class SlotDeckClient implements ClientModInitializer {
 		int selectedIndex =
 				SlotDeckHud.getSelectedIndex();
 
+		int deckIndex =
+				client.player
+						.getInventory()
+						.getSelectedSlot();
+
 		ClientPlayNetworking.send(
-				new SelectDeckItemPayload(selectedIndex)
+				new SelectDeckItemPayload(
+						deckIndex,
+						selectedIndex
+				)
 		);
 	}
 }

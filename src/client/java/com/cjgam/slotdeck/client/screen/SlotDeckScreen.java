@@ -1,5 +1,7 @@
 package com.cjgam.slotdeck.client.screen;
 
+import com.cjgam.slotdeck.client.deck.ClientDeckState;
+import com.cjgam.slotdeck.network.SwapDeckSlotPayload;
 import com.cjgam.slotdeck.network.SwapInventorySlotsPayload;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.minecraft.client.Minecraft;
@@ -9,11 +11,16 @@ import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.ItemStack;
+import com.cjgam.slotdeck.deck.PlayerDecks;
+import com.cjgam.slotdeck.network.RequestDeckSyncPayload;
+import com.cjgam.slotdeck.network.SwapDecksPayload;
+import com.cjgam.slotdeck.network.SwapDeckItemsPayload;
+import com.cjgam.slotdeck.network.QuickMovePayload;
+import org.lwjgl.glfw.GLFW;
 
 public final class SlotDeckScreen extends Screen {
 
     private static final int DECK_SLOT_COUNT = 5;
-    private static final int FIRST_DECK_SLOT = 9;
 
     private static final int INVENTORY_COLUMNS = 9;
     private static final int INVENTORY_ROWS = 3;
@@ -25,19 +32,30 @@ public final class SlotDeckScreen extends Screen {
     private static final int PANEL_WIDTH = 230;
     private static final int PANEL_HEIGHT = 205;
 
-    /*
-     * Copia visual independiente del inventario.
-     * Permite que el editor se actualice aunque
-     * el mundo individual esté pausado.
-     */
-    private final ItemStack[] displayedItems =
+    private static final int AREA_NONE = 0;
+    private static final int AREA_DECK = 1;
+    private static final int AREA_INVENTORY = 2;
+
+    private final ItemStack[] displayedDeckItems =
+            new ItemStack[DECK_SLOT_COUNT];
+
+    private final ItemStack[] displayedInventoryItems =
             new ItemStack[INVENTORY_SLOT_COUNT];
 
-    /*
-     * Primera casilla seleccionada con clic.
-     */
-    private int pickedSlot = -1;
+    private int deckIndex;
 
+    /*
+     * Deck seleccionado como origen de un intercambio.
+     * -1 significa que no estamos en modo intercambio.
+     */
+    private int swapSourceDeckIndex = -1;
+
+    /*
+     * La casilla de origen continúa siendo el lugar real
+     * del objeto que se muestra en el cursor.
+     */
+    private int pickedArea = AREA_NONE;
+    private int pickedIndex = -1;
     private ItemStack pickedStack = ItemStack.EMPTY;
 
     public SlotDeckScreen() {
@@ -54,21 +72,43 @@ public final class SlotDeckScreen extends Screen {
             return;
         }
 
-        Inventory inventory =
-                client.player.getInventory();
+        Inventory inventory = client.player.getInventory();
+        deckIndex = inventory.getSelectedSlot();
 
-        /*
-         * Creamos una copia de los slots 0–35.
-         */
         for (int index = 0;
              index < INVENTORY_SLOT_COUNT;
              index++) {
 
-            displayedItems[index] =
+            displayedInventoryItems[index] =
                     inventory.getItem(index).copy();
         }
 
+        refreshDeckFromState(deckIndex);
         clearPickedItem();
+    }
+
+    /**
+     * Actualiza las cinco casillas cuando llega una
+     * sincronización nueva desde el servidor.
+     */
+    public void refreshDeckFromState(int syncedDeckIndex) {
+        if (syncedDeckIndex != deckIndex) {
+            return;
+        }
+
+        for (int index = 0;
+             index < DECK_SLOT_COUNT;
+             index++) {
+
+            displayedDeckItems[index] =
+                    ClientDeckState
+                            .getItem(deckIndex, index)
+                            .copy();
+        }
+
+        if (pickedArea != AREA_NONE) {
+            updatePickedStack();
+        }
     }
 
     @Override
@@ -91,8 +131,7 @@ public final class SlotDeckScreen extends Screen {
             return;
         }
 
-        Inventory inventory =
-                client.player.getInventory();
+        Inventory inventory = client.player.getInventory();
 
         int panelX = (width - PANEL_WIDTH) / 2;
         int panelY = (height - PANEL_HEIGHT) / 2;
@@ -108,14 +147,10 @@ public final class SlotDeckScreen extends Screen {
                 true
         );
 
-        int selectedHotbarSlot =
-                inventory.getSelectedSlot() + 1;
-
         graphics.text(
                 font,
                 Component.literal(
-                        "Deck del espacio "
-                                + selectedHotbarSlot
+                        "Deck del espacio " + (deckIndex + 1)
                 ),
                 panelX + 10,
                 panelY + 27,
@@ -150,7 +185,6 @@ public final class SlotDeckScreen extends Screen {
 
         drawHotbar(
                 graphics,
-                inventory,
                 panelX,
                 panelY,
                 mouseX,
@@ -158,10 +192,39 @@ public final class SlotDeckScreen extends Screen {
         );
 
         /*
-         * El objeto seleccionado sigue al cursor
-         * sin mantener presionado el clic.
+         * Tooltip vanilla del objeto bajo el cursor.
+         *
+         * Muestra nombre, encantamientos, durabilidad,
+         * contenido y datos añadidos por otros mods.
          */
-        if (pickedSlot >= 0 && !pickedStack.isEmpty()) {
+        if (pickedArea == AREA_NONE) {
+            ClickedSlot hoveredSlot =
+                    findClickedSlot(
+                            mouseX,
+                            mouseY
+                    );
+
+            if (hoveredSlot != null) {
+                ItemStack hoveredStack =
+                        getDisplayedItem(
+                                hoveredSlot.area(),
+                                hoveredSlot.index()
+                        );
+
+                if (!hoveredStack.isEmpty()) {
+                    graphics.setTooltipForNextFrame(
+                            font,
+                            hoveredStack,
+                            mouseX,
+                            mouseY
+                    );
+                }
+            }
+        }
+
+        if (pickedArea != AREA_NONE
+                && !pickedStack.isEmpty()) {
+
             graphics.item(
                     pickedStack,
                     mouseX - 8,
@@ -182,132 +245,510 @@ public final class SlotDeckScreen extends Screen {
             MouseButtonEvent event,
             boolean doubleClick
     ) {
+        int mouseButton =
+                event.buttonInfo().button();
+
         /*
-         * Solo utilizamos clic izquierdo.
+         * Solo usamos:
+         * 0 = clic izquierdo
+         * 1 = clic derecho
          */
-        if (event.buttonInfo().button() != 0) {
+        if (mouseButton != 0 && mouseButton != 1) {
             return super.mouseClicked(
                     event,
                     doubleClick
             );
         }
 
-        int clickedSlot =
-                findInventorySlot(
+        ClickedSlot clicked =
+                findClickedSlot(
                         event.x(),
                         event.y()
                 );
 
-        /*
-         * Clic fuera de las casillas:
-         * conserva el objeto seleccionado.
-         */
-        if (clickedSlot < 0) {
+        if (clicked == null) {
             return true;
         }
 
         /*
-         * Primer clic: recoger el objeto.
+         * La hotbar del editor funciona como selector
+         * y organizador de decks.
          */
-        if (pickedSlot < 0) {
+        if (
+                clicked.area() == AREA_INVENTORY
+                        && clicked.index() < PlayerDecks.DECK_COUNT
+        ) {
+            int clickedDeckIndex =
+                    clicked.index();
+
+            /*
+             * Clic derecho:
+             * selecciona o cancela el deck origen.
+             */
+            if (mouseButton == 1) {
+
+                clearPickedItem();
+
+                if (swapSourceDeckIndex == clickedDeckIndex) {
+                    swapSourceDeckIndex = -1;
+                } else {
+                    swapSourceDeckIndex = clickedDeckIndex;
+                }
+
+                return true;
+            }
+
+            /*
+             * Si ya hay un deck origen seleccionado,
+             * hacemos el intercambio.
+             */
+            if (swapSourceDeckIndex >= 0) {
+
+                if (swapSourceDeckIndex == clickedDeckIndex) {
+                    swapSourceDeckIndex = -1;
+                    return true;
+                }
+
+                int sourceDeck =
+                        swapSourceDeckIndex;
+
+                int destinationDeck =
+                        clickedDeckIndex;
+
+                swapSourceDeckIndex = -1;
+
+                /*
+                 * Actualizamos inmediatamente
+                 * el estado local.
+                 */
+                ClientDeckState.swapDecks(
+                        sourceDeck,
+                        destinationDeck
+                );
+
+                ItemStack temporaryHotbarStack =
+                        displayedInventoryItems[sourceDeck];
+
+                displayedInventoryItems[sourceDeck] =
+                        displayedInventoryItems[destinationDeck];
+
+                displayedInventoryItems[destinationDeck] =
+                        temporaryHotbarStack;
+
+                ClientPlayNetworking.send(
+                        new SwapDecksPayload(
+                                sourceDeck,
+                                destinationDeck
+                        )
+                );
+
+                /*
+                 * Mostrar inmediatamente el deck destino.
+                 */
+                deckIndex = destinationDeck;
+
+                refreshDeckFromState(
+                        deckIndex
+                );
+
+                clearPickedItem();
+
+                return true;
+            }
+
+            /*
+             * Clic izquierdo normal:
+             * cambiar de deck.
+             */
+            selectDeck(clickedDeckIndex);
+
+            return true;
+        }
+
+        /*
+         * Fuera de la hotbar solo usamos
+         * el clic izquierdo.
+         */
+        if (mouseButton != 0) {
+            return true;
+        }
+
+        /*
+         * Shift-clic:
+         *
+         * Deck → primera casilla vacía del inventario.
+         * Inventario → primera casilla vacía del deck.
+         */
+        if (isShiftPressed()) {
+            return quickMoveItem(clicked);
+        }
+
+        /*
+         * Recoger objeto.
+         */
+        if (pickedArea == AREA_NONE) {
+
             ItemStack clickedStack =
-                    getDisplayedItem(clickedSlot);
+                    getDisplayedItem(
+                            clicked.area(),
+                            clicked.index()
+                    );
 
             if (clickedStack.isEmpty()) {
                 return true;
             }
 
-            pickedSlot = clickedSlot;
+            pickedArea = clicked.area();
+            pickedIndex = clicked.index();
             pickedStack = clickedStack.copy();
 
             return true;
         }
 
         /*
-         * Segundo clic sobre la misma casilla:
-         * devolver el objeto a su lugar.
+         * Cancelar selección.
          */
-        if (clickedSlot == pickedSlot) {
+        if (
+                clicked.area() == pickedArea
+                        && clicked.index() == pickedIndex
+        ) {
             clearPickedItem();
             return true;
         }
 
         /*
-         * Segundo clic sobre otra casilla:
-         * intercambiar los objetos visualmente.
+         * Inventario ↔ Inventario
          */
-        swapDisplayedItems(
-                pickedSlot,
-                clickedSlot
-        );
+        if (
+                pickedArea == AREA_INVENTORY
+                        && clicked.area() == AREA_INVENTORY
+        ) {
 
-        ClientPlayNetworking.send(
-                new SwapInventorySlotsPayload(
-                        pickedSlot,
-                        clickedSlot
-                )
-        );
+            swapInventoryItems(
+                    pickedIndex,
+                    clicked.index()
+            );
+
+            ClientPlayNetworking.send(
+                    new SwapInventorySlotsPayload(
+                            pickedIndex,
+                            clicked.index()
+                    )
+            );
+
+            updatePickedStack();
+
+            return true;
+        }
 
         /*
-         * Después del intercambio, el objeto que estaba
-         * en la casilla destino queda ahora en la casilla
-         * de origen oculta y continúa en el cursor.
+         * Deck → Inventario
          */
-        pickedStack =
-                getDisplayedItem(pickedSlot).copy();
+        if (
+                pickedArea == AREA_DECK
+                        && clicked.area() == AREA_INVENTORY
+        ) {
+
+            swapDeckAndInventory(
+                    pickedIndex,
+                    clicked.index()
+            );
+
+            ClientPlayNetworking.send(
+                    new SwapDeckSlotPayload(
+                            deckIndex,
+                            pickedIndex,
+                            clicked.index()
+                    )
+            );
+
+            updatePickedStack();
+
+            return true;
+        }
 
         /*
-         * Si la casilla destino estaba vacía, el objeto
-         * se colocó ahí y el cursor queda vacío.
+         * Inventario → Deck
          */
-        if (pickedStack.isEmpty()) {
-            clearPickedItem();
+        if (
+                pickedArea == AREA_INVENTORY
+                        && clicked.area() == AREA_DECK
+        ) {
+
+            swapDeckAndInventory(
+                    clicked.index(),
+                    pickedIndex
+            );
+
+            ClientPlayNetworking.send(
+                    new SwapDeckSlotPayload(
+                            deckIndex,
+                            clicked.index(),
+                            pickedIndex
+                    )
+            );
+
+            updatePickedStack();
+
+            return true;
+        }
+
+        /*
+         * Deck ↔ Deck
+         *
+         * Permite reorganizar las cinco posiciones
+         * dentro del mismo deck.
+         */
+        if (
+                pickedArea == AREA_DECK
+                        && clicked.area() == AREA_DECK
+        ) {
+            int firstSlot =
+                    pickedIndex;
+
+            int secondSlot =
+                    clicked.index();
+
+            if (firstSlot == secondSlot) {
+                clearPickedItem();
+                return true;
+            }
+
+            ItemStack temporary =
+                    displayedDeckItems[firstSlot];
+
+            displayedDeckItems[firstSlot] =
+                    displayedDeckItems[secondSlot];
+
+            displayedDeckItems[secondSlot] =
+                    temporary;
+
+            ClientDeckState.swapItems(
+                    deckIndex,
+                    firstSlot,
+                    secondSlot
+            );
+
+            ClientPlayNetworking.send(
+                    new SwapDeckItemsPayload(
+                            deckIndex,
+                            firstSlot,
+                            secondSlot
+                    )
+            );
+
+            updatePickedStack();
+
+            return true;
         }
 
         return true;
     }
 
-    private void swapDisplayedItems(
+    private boolean isShiftPressed() {
+        long window =
+                Minecraft.getInstance()
+                        .getWindow()
+                        .handle();
+
+        return GLFW.glfwGetKey(
+                window,
+                GLFW.GLFW_KEY_LEFT_SHIFT
+        ) == GLFW.GLFW_PRESS
+                || GLFW.glfwGetKey(
+                window,
+                GLFW.GLFW_KEY_RIGHT_SHIFT
+        ) == GLFW.GLFW_PRESS;
+    }
+
+    private boolean quickMoveItem(
+            ClickedSlot clicked
+    ) {
+        clearPickedItem();
+        swapSourceDeckIndex = -1;
+
+        ItemStack clickedStack =
+                getDisplayedItem(
+                        clicked.area(),
+                        clicked.index()
+                );
+
+        if (clickedStack.isEmpty()) {
+            return true;
+        }
+
+        /*
+         * Deck → inventario.
+         */
+        if (clicked.area() == AREA_DECK) {
+            ClientPlayNetworking.send(
+                    new QuickMovePayload(
+                            deckIndex,
+                            QuickMovePayload.FROM_DECK,
+                            clicked.index()
+                    )
+            );
+
+            return true;
+        }
+
+        /*
+         * Inventario principal → deck.
+         */
+        if (
+                clicked.area() == AREA_INVENTORY
+                        && clicked.index()
+                        >= PlayerDecks.DECK_COUNT
+        ) {
+            ClientPlayNetworking.send(
+                    new QuickMovePayload(
+                            deckIndex,
+                            QuickMovePayload.FROM_INVENTORY,
+                            clicked.index()
+                    )
+            );
+        }
+
+        return true;
+    }
+
+    public void refreshInventoryFromPlayer() {
+        Minecraft client =
+                Minecraft.getInstance();
+
+        if (client.player == null) {
+            return;
+        }
+
+        Inventory inventory =
+                client.player.getInventory();
+
+        for (
+                int index = 0;
+                index < INVENTORY_SLOT_COUNT;
+                index++
+        ) {
+            displayedInventoryItems[index] =
+                    inventory.getItem(index).copy();
+        }
+    }
+
+    private void swapInventoryItems(
             int firstSlot,
             int secondSlot
     ) {
         ItemStack firstStack =
-                displayedItems[firstSlot];
+                displayedInventoryItems[firstSlot];
 
         ItemStack secondStack =
-                displayedItems[secondSlot];
+                displayedInventoryItems[secondSlot];
 
-        displayedItems[firstSlot] = secondStack;
-        displayedItems[secondSlot] = firstStack;
+        displayedInventoryItems[firstSlot] = secondStack;
+        displayedInventoryItems[secondSlot] = firstStack;
     }
 
-    private ItemStack getDisplayedItem(int slot) {
-        if (slot < 0 || slot >= displayedItems.length) {
+    private void swapDeckAndInventory(
+            int deckSlot,
+            int inventorySlot
+    ) {
+        ItemStack deckStack =
+                displayedDeckItems[deckSlot];
+
+        ItemStack inventoryStack =
+                displayedInventoryItems[inventorySlot];
+
+        displayedDeckItems[deckSlot] = inventoryStack;
+        displayedInventoryItems[inventorySlot] = deckStack;
+    }
+
+    private void updatePickedStack() {
+        pickedStack = getDisplayedItem(
+                pickedArea,
+                pickedIndex
+        ).copy();
+
+        if (pickedStack.isEmpty()) {
+            clearPickedItem();
+        }
+    }
+
+    private ItemStack getDisplayedItem(
+            int area,
+            int index
+    ) {
+        ItemStack stack;
+
+        if (area == AREA_DECK) {
+            if (index < 0
+                    || index >= displayedDeckItems.length) {
+                return ItemStack.EMPTY;
+            }
+
+            stack = displayedDeckItems[index];
+        } else if (area == AREA_INVENTORY) {
+            if (index < 0
+                    || index >= displayedInventoryItems.length) {
+                return ItemStack.EMPTY;
+            }
+
+            stack = displayedInventoryItems[index];
+        } else {
             return ItemStack.EMPTY;
         }
-
-        ItemStack stack = displayedItems[slot];
 
         return stack == null
                 ? ItemStack.EMPTY
                 : stack;
     }
 
+    private void selectDeck(int newDeckIndex) {
+        if (
+                newDeckIndex < 0
+                        || newDeckIndex >= PlayerDecks.DECK_COUNT
+        ) {
+            return;
+        }
+
+        if (newDeckIndex == deckIndex) {
+            return;
+        }
+
+        /*
+         * Si había un objeto seleccionado virtualmente,
+         * lo soltamos antes de cambiar de deck.
+         *
+         * No se pierde ningún objeto porque todavía no se
+         * había realizado ningún intercambio en el servidor.
+         */
+        swapSourceDeckIndex = -1;
+        clearPickedItem();
+
+        deckIndex = newDeckIndex;
+
+        /*
+         * Mostramos inmediatamente la información almacenada
+         * en el cliente mientras llega la confirmación del servidor.
+         */
+        refreshDeckFromState(deckIndex);
+
+        ClientPlayNetworking.send(
+                new RequestDeckSyncPayload(deckIndex)
+        );
+    }
+
     private void clearPickedItem() {
-        pickedSlot = -1;
+        pickedArea = AREA_NONE;
+        pickedIndex = -1;
         pickedStack = ItemStack.EMPTY;
     }
 
-    private int findInventorySlot(
+    private ClickedSlot findClickedSlot(
             double mouseX,
             double mouseY
     ) {
         int panelX = (width - PANEL_WIDTH) / 2;
         int panelY = (height - PANEL_HEIGHT) / 2;
 
-        /*
-         * Cinco casillas superiores del deck.
-         */
         int deckTotalWidth =
                 DECK_SLOT_COUNT * SLOT_SIZE
                         + (DECK_SLOT_COUNT - 1)
@@ -334,13 +775,13 @@ public final class SlotDeckScreen extends Screen {
                     slotX,
                     deckY
             )) {
-                return FIRST_DECK_SLOT + index;
+                return new ClickedSlot(
+                        AREA_DECK,
+                        index
+                );
             }
         }
 
-        /*
-         * Tres filas del inventario principal.
-         */
         int gridWidth =
                 INVENTORY_COLUMNS * SLOT_SIZE
                         + (INVENTORY_COLUMNS - 1)
@@ -376,16 +817,17 @@ public final class SlotDeckScreen extends Screen {
                         slotX,
                         slotY
                 )) {
-                    return 9
-                            + row * INVENTORY_COLUMNS
-                            + column;
+                    return new ClickedSlot(
+                            AREA_INVENTORY,
+                            9
+                                    + row
+                                    * INVENTORY_COLUMNS
+                                    + column
+                    );
                 }
             }
         }
 
-        /*
-         * Hotbar.
-         */
         int hotbarY = panelY + 176;
 
         for (int index = 0;
@@ -403,11 +845,14 @@ public final class SlotDeckScreen extends Screen {
                     slotX,
                     hotbarY
             )) {
-                return index;
+                return new ClickedSlot(
+                        AREA_INVENTORY,
+                        index
+                );
             }
         }
 
-        return -1;
+        return null;
     }
 
     private boolean isInsideSlot(
@@ -471,9 +916,6 @@ public final class SlotDeckScreen extends Screen {
                             + index
                             * (SLOT_SIZE + SLOT_GAP);
 
-            int inventoryIndex =
-                    FIRST_DECK_SLOT + index;
-
             boolean hovered =
                     isInsideSlot(
                             mouseX,
@@ -483,7 +925,8 @@ public final class SlotDeckScreen extends Screen {
                     );
 
             boolean picked =
-                    inventoryIndex == pickedSlot;
+                    pickedArea == AREA_DECK
+                            && pickedIndex == index;
 
             drawSlot(
                     graphics,
@@ -500,7 +943,10 @@ public final class SlotDeckScreen extends Screen {
             if (!picked) {
                 drawItem(
                         graphics,
-                        getDisplayedItem(inventoryIndex),
+                        getDisplayedItem(
+                                AREA_DECK,
+                                index
+                        ),
                         slotX,
                         startY
                 );
@@ -546,7 +992,8 @@ public final class SlotDeckScreen extends Screen {
 
                 int inventoryIndex =
                         9
-                                + row * INVENTORY_COLUMNS
+                                + row
+                                * INVENTORY_COLUMNS
                                 + column;
 
                 boolean hovered =
@@ -558,7 +1005,8 @@ public final class SlotDeckScreen extends Screen {
                         );
 
                 boolean picked =
-                        inventoryIndex == pickedSlot;
+                        pickedArea == AREA_INVENTORY
+                                && pickedIndex == inventoryIndex;
 
                 drawSlot(
                         graphics,
@@ -575,7 +1023,10 @@ public final class SlotDeckScreen extends Screen {
                 if (!picked) {
                     drawItem(
                             graphics,
-                            getDisplayedItem(inventoryIndex),
+                            getDisplayedItem(
+                                    AREA_INVENTORY,
+                                    inventoryIndex
+                            ),
                             slotX,
                             slotY
                     );
@@ -586,7 +1037,6 @@ public final class SlotDeckScreen extends Screen {
 
     private void drawHotbar(
             GuiGraphicsExtractor graphics,
-            Inventory inventory,
             int panelX,
             int panelY,
             int mouseX,
@@ -602,9 +1052,7 @@ public final class SlotDeckScreen extends Screen {
                         + (PANEL_WIDTH - gridWidth) / 2;
 
         int startY = panelY + 176;
-
-        int selectedSlot =
-                inventory.getSelectedSlot();
+        int selectedSlot = deckIndex;
 
         for (int index = 0;
              index < INVENTORY_COLUMNS;
@@ -623,16 +1071,23 @@ public final class SlotDeckScreen extends Screen {
                             startY
                     );
 
-            boolean selected =
-                    index == selectedSlot;
+            boolean selected = index == selectedSlot;
 
             boolean picked =
-                    index == pickedSlot;
+                    pickedArea == AREA_INVENTORY
+                            && pickedIndex == index;
 
-            int borderColor =
-                    hovered || selected
-                            ? 0xFFFFFFFF
-                            : 0xFF606060;
+            int borderColor;
+
+            if (index == swapSourceDeckIndex) {
+                borderColor = 0xFFFFFF00;
+            } else if (hovered) {
+                borderColor = 0xFFFFFFFF;
+            } else if (selected) {
+                borderColor = 0xFFFFFFFF;
+            } else {
+                borderColor = 0xFF606060;
+            }
 
             int backgroundColor;
 
@@ -655,7 +1110,10 @@ public final class SlotDeckScreen extends Screen {
             if (!picked) {
                 drawItem(
                         graphics,
-                        getDisplayedItem(index),
+                        getDisplayedItem(
+                                AREA_INVENTORY,
+                                index
+                        ),
                         slotX,
                         startY
                 );
@@ -697,17 +1155,10 @@ public final class SlotDeckScreen extends Screen {
             return;
         }
 
-        int itemX =
-                slotX + (SLOT_SIZE - 16) / 2;
+        int itemX = slotX + (SLOT_SIZE - 16) / 2;
+        int itemY = slotY + (SLOT_SIZE - 16) / 2;
 
-        int itemY =
-                slotY + (SLOT_SIZE - 16) / 2;
-
-        graphics.item(
-                stack,
-                itemX,
-                itemY
-        );
+        graphics.item(stack, itemX, itemY);
 
         graphics.itemDecorations(
                 font,
@@ -720,5 +1171,11 @@ public final class SlotDeckScreen extends Screen {
     @Override
     public boolean isPauseScreen() {
         return true;
+    }
+
+    private record ClickedSlot(
+            int area,
+            int index
+    ) {
     }
 }
